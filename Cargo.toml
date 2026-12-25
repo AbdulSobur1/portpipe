@@ -1,0 +1,19 @@
+[package]
+name = "portpipe"
+version = "0.1.0"
+edition = "2024"
+description = "Expose a local port through your own server"
+license = "MIT"
+repository = "https://github.com/AbdulSobur1/portpipe"
+readme = "README.md"
+keywords = ["tunnel", "localhost", "webhook", "proxy", "self-hosted"]
+categories = ["command-line-utilities", "network-programming"]
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+getrandom = "0.4.4"
+hex = "0.4.3"
+hmac = "0.13.0"
+sha2 = "0.11.3"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
