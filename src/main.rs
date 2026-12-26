@@ -1,12 +1,16 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
+use std::path::PathBuf;
 use std::time::Duration;
+
+use portpipe::tls::{client_config, server_config};
+use portpipe::{run_client, serve};
 use tokio::net::TcpListener;
+use tokio_rustls::TlsConnector;
 
 #[derive(Parser)]
 #[command(version, about = "Expose a local port through your own server")]
 struct Cli {
-    /// Shared secret, at least 16 characters
     #[arg(long, env = "PORTPIPE_TOKEN", hide_env_values = true, global = true)]
     token: Option<String>,
     #[command(subcommand)]
@@ -15,25 +19,24 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run on your public server
     Server {
-        /// Where clients connect
         #[arg(long, default_value = "0.0.0.0:7835")]
         control: String,
-        /// Where visitors connect (put an HTTPS proxy in front)
         #[arg(long, default_value = "127.0.0.1:8080")]
         public: String,
+        #[arg(long, default_value = "server.pem")]
+        cert: PathBuf,
+        #[arg(long, default_value = "server.key")]
+        key: PathBuf,
     },
-    /// Run on your laptop
     Client {
-        /// Local port to expose
         port: u16,
-        /// Server address, for example tunnel.example.com:7835
         #[arg(long)]
         server: String,
-        /// Local host your app listens on
         #[arg(long, default_value = "localhost")]
         host: String,
+        #[arg(long, help = "SHA-256 hex fingerprint of the server TLS certificate (TOFU pin)")]
+        pin: Option<String>,
     },
 }
 
@@ -41,22 +44,31 @@ enum Command {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let token = cli.token.unwrap_or_default();
-    ensure!(
-        token.len() >= 16,
-        "set PORTPIPE_TOKEN (at least 16 characters)"
-    );
+    ensure!(token.len() >= 16, "set PORTPIPE_TOKEN (at least 16 characters)");
 
     match cli.command {
-        Command::Server { control, public } => {
+        Command::Server { control, public, cert, key } => {
+            let cert_pem = std::fs::read_to_string(&cert)
+                .with_context(|| format!("reading cert {}", cert.display()))?;
+            let key_pem = std::fs::read_to_string(&key)
+                .with_context(|| format!("reading key {}", key.display()))?;
+            let tls_config = server_config(&cert_pem, &key_pem)?;
             let c = TcpListener::bind(&control).await?;
             let p = TcpListener::bind(&public).await?;
             eprintln!("control on {control}, public on {public}");
-            portpipe::serve(c, p, token).await
+            serve(c, p, token, std::sync::Arc::new(tls_config)).await
         }
-        Command::Client { port, server, host } => {
+        Command::Client { port, server, host, pin } => {
+            let config = client_config()?;
+            let connector = TlsConnector::from(std::sync::Arc::new(config));
+            let pin_bytes: Option<Vec<u8>> = match &pin {
+                Some(p) => Some(hex::decode(p).context("pin must be hex")?),
+                None => None,
+            };
+            let tls_host = server.split(':').next().unwrap_or(&server);
             let local = format!("{host}:{port}");
             loop {
-                if let Err(e) = portpipe::run_client(&server, &local, &token).await {
+                if let Err(e) = run_client(&server, &local, tls_host, &token, connector.clone(), pin_bytes.clone()).await {
                     eprintln!("{e:#}; retrying in 3s");
                 }
                 tokio::time::sleep(Duration::from_secs(3)).await;

@@ -1,5 +1,6 @@
 //! portpipe: expose a local TCP port through a server you own.
 //!
+//! The control and data channels between client and server are encrypted with TLS.
 //! The server challenges every connection with a random nonce. The client answers
 //! with an HMAC of it, so the token itself never crosses the network.
 //! Each public connection gets its own data connection back to the client.
@@ -15,6 +16,13 @@ use tokio::{
     time::{interval, sleep, timeout},
 };
 
+pub mod cert;
+pub mod tls;
+
+use rustls::ServerConfig;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tls::{client_config, server_config, verify_pin, TunnelStream};
+
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const PENDING_TIMEOUT: Duration = Duration::from_secs(10);
 const PING_EVERY: Duration = Duration::from_secs(10);
@@ -24,9 +32,7 @@ const MAX_HANDSHAKES: usize = 128;
 
 #[derive(Default)]
 struct State {
-    /// Set while a client is connected; used to ask it for data connections.
     client: Option<mpsc::Sender<u64>>,
-    /// Public connections waiting for the client to pick them up.
     pending: HashMap<u64, TcpStream>,
     next_id: u64,
 }
@@ -41,8 +47,7 @@ fn sign(token: &str, nonce: &str, command: &str) -> Hmac<Sha256> {
     mac
 }
 
-/// Reads one line a byte at a time, so no tunnelled bytes are swallowed.
-async fn read_line(stream: &mut TcpStream) -> Result<String> {
+async fn read_line<S: AsyncRead + Unpin>(stream: &mut S) -> Result<String> {
     let mut line = Vec::new();
     loop {
         let byte = stream.read_u8().await?;
@@ -54,23 +59,33 @@ async fn read_line(stream: &mut TcpStream) -> Result<String> {
     }
 }
 
-async fn send(stream: &mut TcpStream, line: &str) -> Result<()> {
+async fn send<S: AsyncWrite + Unpin>(stream: &mut S, line: &str) -> Result<()> {
     stream.write_all(format!("{line}\n").as_bytes()).await?;
     Ok(())
 }
 
-/// Runs the public side of the tunnel until an accept call fails.
-pub async fn serve(control: TcpListener, public: TcpListener, token: String) -> Result<()> {
+pub async fn serve(
+    control: TcpListener,
+    public: TcpListener,
+    token: String,
+    tls_config: Arc<ServerConfig>,
+) -> Result<()> {
+    let acceptor = TlsAcceptor::from(tls_config);
     let state = Shared::default();
     let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
     loop {
         tokio::select! {
             conn = control.accept() => {
                 let (stream, addr) = conn?;
-                // Drop newcomers when too many are still authenticating.
                 let Ok(permit) = handshakes.clone().try_acquire_owned() else { continue };
                 let (state, token) = (state.clone(), token.clone());
+                let acceptor = acceptor.clone();
                 tokio::spawn(async move {
+                    let stream = match timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+                        Ok(Ok(s)) => s,
+                        Ok(Err(e)) => { eprintln!("{addr}: tls {e:#}"); return; }
+                        Err(e) => { eprintln!("{addr}: tls timeout {e:#}"); return; }
+                    };
                     let hello = timeout(HANDSHAKE_TIMEOUT, handshake(stream, &token)).await;
                     drop(permit);
                     let result = match hello {
@@ -91,7 +106,7 @@ pub async fn serve(control: TcpListener, public: TcpListener, token: String) -> 
     }
 }
 
-async fn handshake(mut stream: TcpStream, token: &str) -> Result<(TcpStream, String)> {
+async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, token: &str) -> Result<(S, String)> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
     let nonce = hex::encode(bytes);
@@ -107,7 +122,7 @@ async fn handshake(mut stream: TcpStream, token: &str) -> Result<(TcpStream, Str
     Ok((stream, command.to_owned()))
 }
 
-async fn dispatch(mut stream: TcpStream, command: &str, state: Shared) -> Result<()> {
+async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, command: &str, state: Shared) -> Result<()> {
     if command == "CONTROL" {
         return control_session(stream, state).await;
     }
@@ -118,12 +133,11 @@ async fn dispatch(mut stream: TcpStream, command: &str, state: Shared) -> Result
     let visitor = state.lock().await.pending.remove(&id);
     let mut visitor = visitor.context("connection expired")?;
     send(&mut stream, "OK").await?;
-    // Errors here are ordinary disconnects.
     let _ = copy_bidirectional(&mut visitor, &mut stream).await;
     Ok(())
 }
 
-async fn control_session(mut stream: TcpStream, state: Shared) -> Result<()> {
+async fn control_session<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, state: Shared) -> Result<()> {
     let (tx, mut rx) = mpsc::channel(MAX_PENDING);
     {
         let mut s = state.lock().await;
@@ -137,13 +151,12 @@ async fn control_session(mut stream: TcpStream, state: Shared) -> Result<()> {
     send(&mut stream, "OK").await?;
     eprintln!("client connected");
 
-    let (read, mut write) = stream.into_split();
+    let (read, mut write) = tokio::io::split(stream);
     let mut reader = tokio::spawn(async move {
         let mut read = BufReader::new(read.take(u64::MAX));
         let mut line = String::new();
         loop {
             line.clear();
-            read.get_mut().set_limit(16);
             match timeout(DEAD_AFTER, read.read_line(&mut line)).await {
                 Ok(Ok(n)) if n > 0 && line == "PONG\n" => {}
                 _ => return,
@@ -167,7 +180,6 @@ async fn control_session(mut stream: TcpStream, state: Shared) -> Result<()> {
     Ok(())
 }
 
-/// Parks a public connection and asks the client to come and get it.
 async fn offer(visitor: TcpStream, state: Shared) {
     let mut s = state.lock().await;
     let Some(client) = s.client.clone().filter(|c| !c.is_closed()) else {
@@ -189,7 +201,6 @@ async fn offer(visitor: TcpStream, state: Shared) {
 }
 
 async fn offline(mut visitor: TcpStream) {
-    // Read the request first so closing does not reset the connection.
     let mut buf = [0u8; 4096];
     let _ = timeout(Duration::from_secs(2), visitor.read(&mut buf)).await;
     let _ = visitor
@@ -198,24 +209,48 @@ async fn offline(mut visitor: TcpStream) {
     let _ = visitor.shutdown().await;
 }
 
-async fn connect(server: &str, token: &str, command: &str) -> Result<TcpStream> {
+async fn connect(
+    server: &str,
+    tls_host: &str,
+    token: &str,
+    command: &str,
+    connector: &TlsConnector,
+    pin: Option<&[u8]>,
+) -> Result<TunnelStream> {
     timeout(HANDSHAKE_TIMEOUT, async {
-        let mut stream = TcpStream::connect(server)
+        let tcp = TcpStream::connect(server)
             .await
             .with_context(|| format!("cannot reach {server}"))?;
+        let dns = ServerName::try_from(tls_host)?;
+        let mut stream = connector.connect(dns, tcp).await?;
+        if let Some(pin) = pin {
+            verify_pin(&stream, pin)?;
+        } else {
+            if let Ok(certs) = stream.server_certificate() {
+                if let Some(leaf) = certs.first() {
+                    let digest = Sha256::digest(leaf.as_ref());
+                    eprintln!("server certificate fingerprint (pin this on future connects): {}", hex::encode(digest));
+                }
+            }
+        }
         let nonce = read_line(&mut stream).await?;
         let mac = hex::encode(sign(token, &nonce, command).finalize().into_bytes());
         send(&mut stream, &format!("{command} {mac}")).await?;
         let reply = read_line(&mut stream).await?;
         ensure!(reply == "OK", "server refused: {reply}");
         Ok(stream)
-    })
-    .await?
+    }).await?
 }
 
-/// Connects to the server and forwards visitors to `local` until the link drops.
-pub async fn run_client(server: &str, local: &str, token: &str) -> Result<()> {
-    let mut control = connect(server, token, "CONTROL").await?;
+pub async fn run_client(
+    server: &str,
+    local: &str,
+    tls_host: &str,
+    token: &str,
+    connector: TlsConnector,
+    pin: Option<Vec<u8>>,
+) -> Result<()> {
+    let mut control = connect(server, tls_host, token, "CONTROL", &connector, pin.as_deref()).await?;
     eprintln!("tunnel open: {server} -> {local}");
     loop {
         let line = timeout(DEAD_AFTER, read_line(&mut control))
@@ -225,9 +260,11 @@ pub async fn run_client(server: &str, local: &str, token: &str) -> Result<()> {
             send(&mut control, "PONG").await?;
         } else if let Some(id) = line.strip_prefix("OPEN ") {
             let command = format!("DATA {id}");
-            let (server, local, token) = (server.to_owned(), local.to_owned(), token.to_owned());
+            let (server, local, tls_host, token) = (server.to_owned(), local.to_owned(), tls_host.to_owned(), token.to_owned());
+            let connector = connector.clone();
+            let pin = pin.clone();
             tokio::spawn(async move {
-                if let Err(e) = forward(&server, &local, &token, &command).await {
+                if let Err(e) = forward(&server, &tls_host, &local, &token, &command, connector, pin.as_deref()).await {
                     eprintln!("forward failed: {e:#}");
                 }
             });
@@ -235,11 +272,19 @@ pub async fn run_client(server: &str, local: &str, token: &str) -> Result<()> {
     }
 }
 
-async fn forward(server: &str, local: &str, token: &str, command: &str) -> Result<()> {
+async fn forward(
+    server: &str,
+    tls_host: &str,
+    local: &str,
+    token: &str,
+    command: &str,
+    connector: TlsConnector,
+    pin: Option<&[u8]>,
+) -> Result<()> {
     let mut app = TcpStream::connect(local)
         .await
         .with_context(|| format!("is your app running on {local}?"))?;
-    let mut remote = connect(server, token, command).await?;
+    let mut remote = connect(server, tls_host, token, command, &connector, pin).await?;
     let _ = copy_bidirectional(&mut app, &mut remote).await;
     Ok(())
 }

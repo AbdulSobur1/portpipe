@@ -13,7 +13,6 @@ async fn bind() -> (TcpListener, String) {
     (l, addr)
 }
 
-/// An "app" that echoes whatever it receives.
 async fn echo_app() -> String {
     let (l, addr) = bind().await;
     tokio::spawn(async move {
@@ -28,11 +27,14 @@ async fn echo_app() -> String {
     addr
 }
 
-async fn server() -> (String, String) {
+async fn tls_server() -> (String, String, String) {
     let (c, control) = bind().await;
     let (p, public) = bind().await;
-    tokio::spawn(portpipe::serve(c, p, TOKEN.into()));
-    (control, public)
+    let (cert_pem, _key_pem) = portpipe::cert::generate_self_signed("localhost").unwrap();
+    let tls_config = std::sync::Arc::new(portpipe::tls::server_config(&cert_pem, &cert_pem).unwrap());
+    let token = TOKEN.to_string();
+    tokio::spawn(portpipe::serve(c, p, token, tls_config));
+    (control, public, cert_pem)
 }
 
 async fn roundtrip(public: &str, data: Vec<u8>) -> Vec<u8> {
@@ -55,8 +57,11 @@ async fn roundtrip(public: &str, data: Vec<u8>) -> Vec<u8> {
 #[tokio::test]
 async fn forwards_many_large_connections() {
     let app = echo_app().await;
-    let (control, public) = server().await;
-    tokio::spawn(async move { portpipe::run_client(&control, &app, TOKEN).await });
+    let (control, public, cert_pem) = tls_server().await;
+    let pin = hex::decode(portpipe::cert::cert_fingerprint(&cert_pem).unwrap()).unwrap();
+    let config = portpipe::tls::client_config().unwrap();
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+    tokio::spawn(portpipe::run_client(&control, &app, "localhost", TOKEN, connector, Some(pin)));
     sleep(Duration::from_millis(300)).await;
 
     let tasks: Vec<_> = (0..20u8)
@@ -75,8 +80,11 @@ async fn forwards_many_large_connections() {
 
 #[tokio::test]
 async fn rejects_wrong_token() {
-    let (control, _public) = server().await;
-    let err = portpipe::run_client(&control, "127.0.0.1:1", "not-the-right-token")
+    let (control, _public, cert_pem) = tls_server().await;
+    let pin = hex::decode(portpipe::cert::cert_fingerprint(&cert_pem).unwrap()).unwrap();
+    let config = portpipe::tls::client_config().unwrap();
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+    let err = portpipe::run_client(&control, "127.0.0.1:1", "localhost", "not-the-right-token", connector, Some(pin))
         .await
         .unwrap_err();
     assert!(err.to_string().contains("wrong token"), "{err}");
@@ -84,11 +92,15 @@ async fn rejects_wrong_token() {
 
 #[tokio::test]
 async fn rejects_second_client() {
-    let (control, _public) = server().await;
+    let (control, _public, cert_pem) = tls_server().await;
+    let pin = hex::decode(portpipe::cert::cert_fingerprint(&cert_pem).unwrap()).unwrap();
+    let config = portpipe::tls::client_config().unwrap();
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+    let connector2 = connector.clone();
     let first = control.clone();
-    tokio::spawn(async move { portpipe::run_client(&first, "127.0.0.1:1", TOKEN).await });
+    tokio::spawn(portpipe::run_client(&first, "127.0.0.1:1", "localhost", TOKEN, connector, Some(pin.clone())));
     sleep(Duration::from_millis(300)).await;
-    let err = portpipe::run_client(&control, "127.0.0.1:1", TOKEN)
+    let err = portpipe::run_client(&control, "127.0.0.1:1", "localhost", TOKEN, connector2, Some(pin))
         .await
         .unwrap_err();
     assert!(err.to_string().contains("already connected"), "{err}");
@@ -96,15 +108,10 @@ async fn rejects_second_client() {
 
 #[tokio::test]
 async fn says_offline_without_a_client() {
-    let (_control, public) = server().await;
+    let (_control, public, _cert_pem) = tls_server().await;
     let mut s = TcpStream::connect(&public).await.unwrap();
-    s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
-        .await
-        .unwrap();
+    s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
     let mut out = String::new();
-    timeout(Duration::from_secs(5), s.read_to_string(&mut out))
-        .await
-        .unwrap()
-        .unwrap();
+    timeout(Duration::from_secs(5), s.read_to_string(&mut out)).await.unwrap().unwrap();
     assert!(out.starts_with("HTTP/1.1 502"), "{out}");
 }
