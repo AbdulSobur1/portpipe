@@ -1,8 +1,10 @@
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
+use portpipe::config::{ClientConfig, ServerConfig, Tunnel};
 use portpipe::tls::{client_config, server_config};
 use portpipe::{run_client, serve};
 use rustls_pki_types::ServerName;
@@ -29,11 +31,13 @@ enum Command {
         cert: PathBuf,
         #[arg(long, default_value = "server.key")]
         key: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
     },
     Client {
-        port: u16,
+        port: Option<u16>,
         #[arg(long)]
-        server: String,
+        server: Option<String>,
         #[arg(long, default_value = "localhost")]
         host: String,
         #[arg(
@@ -41,7 +45,23 @@ enum Command {
             help = "SHA-256 hex fingerprint of the server TLS certificate (TOFU pin)"
         )]
         pin: Option<String>,
+        #[arg(long)]
+        config: Option<PathBuf>,
     },
+}
+
+/// Split a "host:port" endpoint into its host part (for the TLS SNI).
+fn endpoint_host(endpoint: &str) -> String {
+    if let Some(rest) = endpoint.strip_prefix('[')
+        && let Some(pos) = rest.find(']')
+    {
+        return rest[..pos].to_string();
+    }
+    endpoint
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(endpoint)
+        .to_string()
 }
 
 #[tokio::main]
@@ -59,7 +79,15 @@ async fn main() -> Result<()> {
             public,
             cert,
             key,
+            config,
         } => {
+            let (control, public, cert, key) = match config {
+                Some(path) => {
+                    let c = ServerConfig::load(&path)?;
+                    (c.control, c.public, c.cert.into(), c.key.into())
+                }
+                None => (control, public, cert, key),
+            };
             let cert_pem = std::fs::read_to_string(&cert)
                 .with_context(|| format!("reading cert {}", cert.display()))?;
             let key_pem = std::fs::read_to_string(&key)
@@ -69,37 +97,45 @@ async fn main() -> Result<()> {
             let c = TcpListener::bind(&control).await?;
             let p = TcpListener::bind(&public).await?;
             eprintln!("control on {control}, public on {public}");
-            serve(
-                c,
-                p,
-                token,
-                std::sync::Arc::new(tls_config),
-                server_fingerprint,
-            )
-            .await
+            serve(c, p, token, Arc::new(tls_config), server_fingerprint).await
         }
         Command::Client {
             port,
             server,
             host,
             pin,
+            config,
         } => {
-            let config = client_config()?;
-            let connector = TlsConnector::from(std::sync::Arc::new(config));
-            let pin_bytes: Option<Vec<u8>> = match &pin {
+            let (endpoint, tunnels, cfg_pin) = match config {
+                Some(path) => {
+                    let cfg = ClientConfig::load(&path)?;
+                    ensure!(!cfg.tunnels.is_empty(), "config defines no tunnels");
+                    let tunnels = cfg.tunnels();
+                    (cfg.server, tunnels, cfg.pin)
+                }
+                None => {
+                    let port = port.context("client requires a local port (or --config)")?;
+                    let endpoint = server.context("--server is required")?;
+                    let tunnels = vec![Tunnel::new(format!("{host}:{port}"), None)];
+                    (endpoint, tunnels, pin.clone())
+                }
+            };
+            let pin_str = pin.or(cfg_pin);
+            let pin_bytes: Option<Vec<u8>> = match &pin_str {
                 Some(p) => Some(hex::decode(p).context("pin must be hex")?),
                 None => None,
             };
-            // Leak static strings for TLS connector (requires ServerName<'static>)
-            let server_static: &'static str = Box::leak(server.into_boxed_str());
-            let host_static: &'static str = Box::leak(host.into_boxed_str());
-            let tls_host = ServerName::try_from(host_static).context("invalid TLS hostname")?;
-            let local = format!("{host_static}:{port}");
+            let config = client_config()?;
+            let connector = TlsConnector::from(Arc::new(config));
+            // Leak static strings for the TLS connector (requires ServerName<'static>)
+            let server_static: &'static str = Box::leak(endpoint.clone().into_boxed_str());
+            let sni_static: &'static str = Box::leak(endpoint_host(&endpoint).into_boxed_str());
+            let tls_host = ServerName::try_from(sni_static).context("invalid TLS hostname")?;
             loop {
                 if let Err(e) = run_client(
                     server_static,
                     tls_host.clone(),
-                    &local,
+                    &tunnels,
                     &token,
                     connector.clone(),
                     pin_bytes.clone(),

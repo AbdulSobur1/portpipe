@@ -1,3 +1,4 @@
+use portpipe::Tunnel;
 use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -28,6 +29,32 @@ async fn echo_app() -> String {
     addr
 }
 
+/// An echo backend that prepends a tag so the test can tell which tunnel
+/// handled a request.
+async fn tagged_echo(tag: &[u8]) -> String {
+    let (l, addr) = bind().await;
+    let tag = tag.to_vec();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = l.accept().await.unwrap();
+            let tag = tag.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = timeout(Duration::from_secs(2), s.read(&mut buf))
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or(0);
+                let mut resp = tag;
+                resp.extend_from_slice(&buf[..n]);
+                let _ = s.write_all(&resp).await;
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+    addr
+}
+
 async fn tls_server() -> (String, String, String, String) {
     let (c, control) = bind().await;
     let (p, public) = bind().await;
@@ -44,6 +71,10 @@ async fn tls_server() -> (String, String, String, String) {
         fingerprint.clone(),
     ));
     (control, public, cert_pem, fingerprint)
+}
+
+fn leaked(tunnels: Vec<Tunnel>) -> &'static [Tunnel] {
+    Box::leak(tunnels.into_boxed_slice())
 }
 
 async fn roundtrip(public: &str, data: Vec<u8>) -> Vec<u8> {
@@ -63,6 +94,15 @@ async fn roundtrip(public: &str, data: Vec<u8>) -> Vec<u8> {
     out
 }
 
+async fn http_roundtrip(public: &str, host: &str) -> Vec<u8> {
+    let mut s = TcpStream::connect(public).await.unwrap();
+    let req = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    let _ = timeout(Duration::from_secs(3), s.read_to_end(&mut out)).await;
+    out
+}
+
 #[tokio::test]
 async fn forwards_many_large_connections() {
     let app = echo_app().await;
@@ -73,11 +113,11 @@ async fn forwards_many_large_connections() {
     let server_static: &'static str = Box::leak(_control.clone().into_boxed_str());
     let tls_host_static: &'static str = Box::leak("localhost".to_string().into_boxed_str());
     let tls_host = rustls_pki_types::ServerName::try_from(tls_host_static).unwrap();
-    let app_static: &'static str = Box::leak(app.into_boxed_str());
+    let tunnels: &'static [Tunnel] = leaked(vec![Tunnel::new(app, None)]);
     tokio::spawn(portpipe::run_client(
         server_static,
         tls_host,
-        app_static,
+        tunnels,
         TOKEN,
         connector,
         Some(pin),
@@ -107,10 +147,11 @@ async fn rejects_wrong_token() {
     let server_static: &'static str = Box::leak(_control.clone().into_boxed_str());
     let tls_host_static: &'static str = Box::leak("localhost".to_string().into_boxed_str());
     let tls_host = rustls_pki_types::ServerName::try_from(tls_host_static).unwrap();
+    let tunnels = vec![Tunnel::new("127.0.0.1:1", None)];
     let err = portpipe::run_client(
         server_static,
         tls_host,
-        "127.0.0.1:1",
+        &tunnels,
         WRONG_TOKEN,
         connector,
         Some(pin),
@@ -130,11 +171,12 @@ async fn rejects_second_client() {
     let server_static: &'static str = Box::leak(_control.clone().into_boxed_str());
     let tls_host_static: &'static str = Box::leak("localhost".to_string().into_boxed_str());
     let tls_host = rustls_pki_types::ServerName::try_from(tls_host_static).unwrap();
-    let _first = _control.clone();
+    let tunnels = vec![Tunnel::new("127.0.0.1:1", None)];
+    let spawn_tunnels: &'static [Tunnel] = leaked(tunnels.clone());
     tokio::spawn(portpipe::run_client(
         server_static,
         tls_host.clone(),
-        "127.0.0.1:1",
+        spawn_tunnels,
         TOKEN,
         connector,
         Some(pin.clone()),
@@ -143,7 +185,7 @@ async fn rejects_second_client() {
     let err = portpipe::run_client(
         server_static,
         tls_host,
-        "127.0.0.1:1",
+        &tunnels,
         TOKEN,
         connector2,
         Some(pin),
@@ -166,4 +208,71 @@ async fn says_offline_without_a_client() {
         .unwrap()
         .unwrap();
     assert!(out.starts_with("HTTP/1.1 502"), "{out}");
+}
+
+#[tokio::test]
+async fn multi_tunnel_routes_by_subdomain() {
+    let app = tagged_echo(b"A").await;
+    let api = tagged_echo(b"B").await;
+    let (_control, public, _cert_pem, fingerprint) = tls_server().await;
+    let pin = hex::decode(&fingerprint).unwrap();
+    let config = portpipe::tls::client_config().unwrap();
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+    let server_static: &'static str = Box::leak(_control.clone().into_boxed_str());
+    let tls_host_static: &'static str = Box::leak("localhost".to_string().into_boxed_str());
+    let tls_host = rustls_pki_types::ServerName::try_from(tls_host_static).unwrap();
+    let tunnels: &'static [Tunnel] = leaked(vec![
+        Tunnel::new(app, Some("app".into())),
+        Tunnel::new(api, Some("api".into())),
+    ]);
+    tokio::spawn(portpipe::run_client(
+        server_static,
+        tls_host,
+        tunnels,
+        TOKEN,
+        connector,
+        Some(pin),
+    ));
+    sleep(Duration::from_millis(300)).await;
+
+    let app_resp = http_roundtrip(&public, "app.example.com").await;
+    assert!(
+        app_resp.starts_with(b"A"),
+        "app routing failed: {app_resp:?}"
+    );
+    let api_resp = http_roundtrip(&public, "api.example.com").await;
+    assert!(
+        api_resp.starts_with(b"B"),
+        "api routing failed: {api_resp:?}"
+    );
+}
+
+#[tokio::test]
+async fn multi_tunnel_unknown_host_without_default_502() {
+    let app = tagged_echo(b"A").await;
+    let (_control, public, _cert_pem, fingerprint) = tls_server().await;
+    let pin = hex::decode(&fingerprint).unwrap();
+    let config = portpipe::tls::client_config().unwrap();
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+    let server_static: &'static str = Box::leak(_control.clone().into_boxed_str());
+    let tls_host_static: &'static str = Box::leak("localhost".to_string().into_boxed_str());
+    let tls_host = rustls_pki_types::ServerName::try_from(tls_host_static).unwrap();
+    let tunnels: &'static [Tunnel] = leaked(vec![Tunnel::new(app, Some("app".into()))]);
+    tokio::spawn(portpipe::run_client(
+        server_static,
+        tls_host,
+        tunnels,
+        TOKEN,
+        connector,
+        Some(pin),
+    ));
+    sleep(Duration::from_millis(300)).await;
+
+    // Only "app" is registered; an unknown host is not the single named tunnel's
+    // concern, so it must be rejected with 502 (not silently routed).
+    let resp = http_roundtrip(&public, "other.example.com").await;
+    assert!(
+        resp.starts_with(b"HTTP/1.1 502"),
+        "expected 502, got {resp:?}"
+    );
 }

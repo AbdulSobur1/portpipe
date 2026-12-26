@@ -3,24 +3,33 @@
 //! The control and data channels between client and server are encrypted with TLS.
 //! The server challenges every connection with a random nonce. The client answers
 //! with an HMAC of it, so the token itself never crosses the network.
-//! Each public connection gets its own data connection back to the client.
+//!
+//! A client can register several tunnels, each addressed by a subdomain (an empty
+//! subdomain is the default tunnel). Public HTTP requests are routed by their Host
+//! header to the tunnel for that subdomain; other traffic falls back to the default
+//! tunnel, or is rejected with 502 when there is none.
 
 use anyhow::{Context, Result, bail, ensure};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::{
     io::{
         AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
         copy_bidirectional,
     },
     net::{TcpListener, TcpStream},
-    sync::{Mutex, Semaphore, mpsc},
-    time::{interval, sleep, timeout},
+    sync::{Mutex, mpsc},
+    time::{interval, timeout},
 };
 
 pub mod cert;
+pub mod config;
 pub mod tls;
+
+pub use config::Tunnel;
 
 use rustls::ServerConfig;
 use rustls_pki_types::ServerName;
@@ -28,17 +37,24 @@ use tls::{TunnelStream, verify_pin};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const PENDING_TIMEOUT: Duration = Duration::from_secs(10);
 const PING_EVERY: Duration = Duration::from_secs(10);
 const DEAD_AFTER: Duration = Duration::from_secs(30);
 const MAX_PENDING: usize = 256;
 const MAX_HANDSHAKES: usize = 128;
+const MAX_INITIAL: usize = 32 * 1024;
+const INITIAL_TOTAL: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct State {
-    client: Option<mpsc::Sender<u64>>,
-    pending: HashMap<u64, TcpStream>,
+    client: Option<mpsc::Sender<String>>,
+    tunnels: HashSet<String>,
+    pending: HashMap<u64, Pending>,
     next_id: u64,
+}
+
+struct Pending {
+    visitor: TcpStream,
+    head: Vec<u8>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -77,7 +93,7 @@ pub async fn serve(
 ) -> Result<()> {
     let acceptor = TlsAcceptor::from(tls_config);
     let state = Shared::default();
-    let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
+    let handshakes = Arc::new(tokio::sync::Semaphore::new(MAX_HANDSHAKES));
     loop {
         tokio::select! {
             conn = control.accept() => {
@@ -145,38 +161,118 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         .strip_prefix("DATA ")
         .context("unknown command")?
         .parse()?;
-    let visitor = state.lock().await.pending.remove(&id);
-    let mut visitor = visitor.context("connection expired")?;
+    let Pending { mut visitor, head } = state
+        .lock()
+        .await
+        .pending
+        .remove(&id)
+        .context("connection expired")?;
+    if !head.is_empty() {
+        stream.write_all(&head).await?;
+    }
     let _ = copy_bidirectional(&mut visitor, &mut stream).await;
     Ok(())
 }
 
 async fn control_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
-    mut stream: S,
+    stream: S,
     state: Shared,
 ) -> Result<()> {
-    let (tx, mut rx) = mpsc::channel(MAX_PENDING);
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let (tx, mut rx) = mpsc::channel::<String>(MAX_PENDING);
     {
         let mut s = state.lock().await;
         if s.client.as_ref().is_some_and(|c| !c.is_closed()) {
             drop(s);
-            send(&mut stream, "ERR another client is already connected").await?;
+            send(&mut wr, "ERR another client is already connected").await?;
+            // Drain the inbound registration data so the client receives the
+            // error instead of a connection reset.
+            let mut buf = [0u8; 256];
+            let _ = timeout(Duration::from_secs(2), async {
+                loop {
+                    match rd.read(&mut buf).await {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+            })
+            .await;
             bail!("second client rejected");
         }
         s.client = Some(tx);
     }
-    send(&mut stream, "OK").await?;
-    eprintln!("client connected");
 
-    let (read, mut write) = tokio::io::split(stream);
-    let mut reader = tokio::spawn(async move {
-        let mut read = BufReader::new(read.take(u64::MAX));
+    let mut reader = BufReader::new(rd);
+
+    // Registration phase: the client lists its tunnels (one "TUNNEL <sub>" per
+    // tunnel, empty subdomain for the default) and then sends "READY".
+    let mut registered: Vec<String> = Vec::new();
+    loop {
+        let mut line = String::new();
+        match timeout(DEAD_AFTER, reader.read_line(&mut line)).await {
+            Ok(Ok(n)) if n > 0 => {
+                let line = line
+                    .trim_end_matches('\n')
+                    .trim_end_matches('\r')
+                    .to_string();
+                if line == "READY" {
+                    break;
+                }
+                if let Some(rest) = line.strip_prefix("TUNNEL ") {
+                    let sub = rest.to_string();
+                    if state.lock().await.tunnels.contains(&sub) {
+                        let _ = send(&mut wr, &format!("ERR duplicate subdomain: {sub}")).await;
+                        state.lock().await.client = None;
+                        bail!("duplicate subdomain");
+                    }
+                    registered.push(sub);
+                } else if line == "PONG" {
+                    // ignore a stray pong during registration
+                } else {
+                    let _ = send(&mut wr, &format!("ERR bad registration: {line}")).await;
+                    state.lock().await.client = None;
+                    bail!("bad registration");
+                }
+            }
+            _ => {
+                state.lock().await.client = None;
+                bail!("control ended during registration");
+            }
+        }
+    }
+
+    {
+        let mut s = state.lock().await;
+        for sub in &registered {
+            s.tunnels.insert(sub.clone());
+        }
+    }
+    send(&mut wr, &format!("OK {}", registered.len())).await?;
+    eprintln!("client connected with {} tunnel(s)", registered.len());
+
+    // Normal operation: the client answers PINGs and the server pushes OPEN lines.
+    let (lines_tx, mut lines_rx) = mpsc::channel::<String>(64);
+    let reader_task = tokio::spawn(async move {
+        let mut reader = reader;
         let mut line = String::new();
         loop {
             line.clear();
-            match timeout(DEAD_AFTER, read.read_line(&mut line)).await {
-                Ok(Ok(n)) if n > 0 && line == "PONG\n" => {}
-                _ => return,
+            match timeout(DEAD_AFTER, reader.read_line(&mut line)).await {
+                Ok(Ok(n)) if n > 0 => {
+                    if lines_tx
+                        .send(
+                            line.trim_end_matches('\n')
+                                .trim_end_matches('\r')
+                                .to_string(),
+                        )
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                _ => break,
             }
         }
     });
@@ -184,42 +280,135 @@ async fn control_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let mut ping = interval(PING_EVERY);
     loop {
         let message = tokio::select! {
-            _ = &mut reader => break,
+            Some(line) = lines_rx.recv() => {
+                if line == "PONG" {
+                    continue;
+                }
+                break;
+            }
             _ = ping.tick() => "PING\n".to_owned(),
-            Some(id) = rx.recv() => format!("OPEN {id}\n"),
+            Some(message) = rx.recv() => {
+                if message.ends_with('\n') {
+                    message
+                } else {
+                    format!("{message}\n")
+                }
+            },
         };
-        if write.write_all(message.as_bytes()).await.is_err() {
+        if wr.write_all(message.as_bytes()).await.is_err() {
             break;
         }
     }
-    reader.abort();
+    reader_task.abort();
+
+    {
+        let mut s = state.lock().await;
+        for sub in &registered {
+            s.tunnels.remove(sub);
+        }
+        s.client = None;
+    }
     eprintln!("client disconnected");
     Ok(())
 }
 
 async fn offer(visitor: TcpStream, state: Shared) {
-    let mut s = state.lock().await;
-    let Some(client) = s.client.clone().filter(|c| !c.is_closed()) else {
-        drop(s);
+    let mut visitor = visitor;
+    let buf = read_initial(&mut visitor).await.unwrap_or_default();
+    let host_sub = host_subdomain(&buf);
+    let (target, client) = {
+        let s = state.lock().await;
+        (
+            resolve_target(&s.tunnels, host_sub.as_deref()),
+            s.client.clone(),
+        )
+    };
+    let (Some(target), Some(client)) = (target, client) else {
         return offline(visitor).await;
     };
+
+    let mut s = state.lock().await;
     if s.pending.len() >= MAX_PENDING {
-        return;
+        drop(s);
+        return offline(visitor).await;
     }
     s.next_id += 1;
     let id = s.next_id;
-    if client.try_send(id).is_err() {
-        return;
+    let message = format!("OPEN {id} {target}\n");
+    if client.try_send(message).is_err() {
+        drop(s);
+        return offline(visitor).await;
     }
-    s.pending.insert(id, visitor);
+    s.pending.insert(id, Pending { visitor, head: buf });
     drop(s);
-    sleep(PENDING_TIMEOUT).await;
-    state.lock().await.pending.remove(&id);
+}
+
+/// Read whatever arrives until the end of an HTTP header block, a cap, or a
+/// timeout, and return those bytes (the caller replays them to the tunnel).
+async fn read_initial(visitor: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let deadline = tokio::time::Instant::now() + INITIAL_TOTAL;
+    loop {
+        if buf.len() >= MAX_INITIAL {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let n = match timeout(remaining, visitor.read(&mut chunk)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => n,
+            Ok(Err(_)) | Err(_) => break,
+        };
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    Ok(buf)
+}
+
+/// Extract the routing subdomain from a buffered HTTP request, or None.
+fn host_subdomain(buf: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(buf);
+    for line in text.split("\r\n") {
+        let line = line.trim();
+        if line.len() > 5 && line[..5].eq_ignore_ascii_case("host:") {
+            let value = line[5..].trim();
+            let host = value.split('/').next().unwrap_or(value);
+            let host = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
+            let host = host.to_lowercase();
+            return Some(host.split('.').next().unwrap_or(&host).to_string());
+        }
+    }
+    None
+}
+
+fn resolve_target(tunnels: &HashSet<String>, host_sub: Option<&str>) -> Option<String> {
+    if let Some(sub) = host_sub {
+        if tunnels.contains(sub) {
+            return Some(sub.to_string());
+        }
+        if tunnels.contains("") {
+            // A default tunnel catches unrecognised hosts.
+            return Some(String::new());
+        }
+        // HTTP with an unmatched host and no default: reject rather than guess.
+        return None;
+    }
+    // Non-HTTP or no Host: default if present, else the single tunnel, else 502.
+    if tunnels.contains("") {
+        return Some(String::new());
+    }
+    if tunnels.len() == 1 {
+        return tunnels.iter().next().map(|s| s.to_string());
+    }
+    None
 }
 
 async fn offline(mut visitor: TcpStream) {
-    let mut buf = [0u8; 4096];
-    let _ = timeout(Duration::from_secs(2), visitor.read(&mut buf)).await;
     let _ = visitor
         .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 17\r\nConnection: close\r\n\r\nTunnel is offline")
         .await;
@@ -261,11 +450,21 @@ async fn connect(
 pub async fn run_client(
     server: &'static str,
     tls_host: ServerName<'static>,
-    local: &str,
+    tunnels: &[Tunnel],
     token: &str,
     connector: TlsConnector,
     pin: Option<Vec<u8>>,
 ) -> Result<()> {
+    let mut local_by_sub: HashMap<String, String> = HashMap::new();
+    for t in tunnels {
+        ensure!(
+            !local_by_sub.contains_key(&t.subdomain),
+            "duplicate tunnel subdomain: {:?}",
+            t.subdomain
+        );
+        local_by_sub.insert(t.subdomain.clone(), t.local.clone());
+    }
+
     let mut control = connect(
         server,
         tls_host.clone(),
@@ -275,19 +474,36 @@ pub async fn run_client(
         pin.as_deref(),
     )
     .await?;
+
+    for t in tunnels {
+        send(&mut control, &format!("TUNNEL {}", t.subdomain)).await?;
+    }
+    send(&mut control, "READY").await?;
     let confirm = read_line(&mut control).await?;
-    ensure!(confirm == "OK", "control session refused: {confirm}");
-    eprintln!("tunnel open: {server} -> {local}");
+    ensure!(
+        confirm.starts_with("OK"),
+        "control session refused: {confirm}"
+    );
+    eprintln!("tunnel open: {server} -> {} tunnel(s)", tunnels.len());
+
     loop {
         let line = timeout(DEAD_AFTER, read_line(&mut control))
             .await
             .context("server went quiet")??;
         if line == "PING" {
             send(&mut control, "PONG").await?;
-        } else if let Some(id) = line.strip_prefix("OPEN ") {
+        } else if let Some(rest) = line.strip_prefix("OPEN ") {
+            let (id, sub) = match rest.split_once(' ') {
+                Some((id, sub)) => (id, sub),
+                None => (rest, ""),
+            };
+            let Some(local) = local_by_sub.get(sub) else {
+                eprintln!("no tunnel for subdomain {sub:?}");
+                continue;
+            };
             let command = format!("DATA {id}");
             let (server, tls_host, local, token) =
-                (server, tls_host.clone(), local.to_owned(), token.to_owned());
+                (server, tls_host.clone(), local.clone(), token.to_owned());
             let connector = connector.clone();
             let pin = pin.clone();
             tokio::spawn(async move {

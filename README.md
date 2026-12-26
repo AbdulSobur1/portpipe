@@ -15,18 +15,16 @@ PORTPIPE_TOKEN=<secret> portpipe client 3000 --server tunnel.example.com:7835
 See [GUIDE.md](GUIDE.md) for setup, HTTPS and publishing.
 
 ## Security
-
 - The token is never sent over the network (HMAC challenge and response).
-- Traffic between client and server is **not encrypted**, and an attacker able to
-  modify that traffic could hijack a connection. Do not send real user data through it yet.
+- Traffic between client and server is encrypted with TLS; the server's
+  certificate fingerprint is pinned by the client (TOFU).
 - Anyone who knows your public URL can reach your local app.
 
 ## Limits
-
 One client per server. No request inspector yet.
 
 ## Roadmap
-
-- TLS between client and server
-- Request inspector and replay
-- Multiple tunnels by subdomain
+- [x] TLS between client and server
+- [x] Multiple tunnels by subdomain
+- [ ] Request inspector and replay
+```
