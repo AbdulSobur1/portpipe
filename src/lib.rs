@@ -10,7 +10,10 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, copy_bidirectional},
+    io::{
+        AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+        copy_bidirectional,
+    },
     net::{TcpListener, TcpStream},
     sync::{Mutex, Semaphore, mpsc},
     time::{interval, sleep, timeout},
@@ -20,8 +23,9 @@ pub mod cert;
 pub mod tls;
 
 use rustls::ServerConfig;
+use rustls_pki_types::ServerName;
+use tls::{TunnelStream, verify_pin};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
-use tls::{client_config, server_config, verify_pin, TunnelStream};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const PENDING_TIMEOUT: Duration = Duration::from_secs(10);
@@ -69,6 +73,7 @@ pub async fn serve(
     public: TcpListener,
     token: String,
     tls_config: Arc<ServerConfig>,
+    server_fingerprint: String,
 ) -> Result<()> {
     let acceptor = TlsAcceptor::from(tls_config);
     let state = Shared::default();
@@ -80,13 +85,14 @@ pub async fn serve(
                 let Ok(permit) = handshakes.clone().try_acquire_owned() else { continue };
                 let (state, token) = (state.clone(), token.clone());
                 let acceptor = acceptor.clone();
+                let fingerprint = server_fingerprint.clone();
                 tokio::spawn(async move {
                     let stream = match timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
                         Ok(Ok(s)) => s,
                         Ok(Err(e)) => { eprintln!("{addr}: tls {e:#}"); return; }
                         Err(e) => { eprintln!("{addr}: tls timeout {e:#}"); return; }
                     };
-                    let hello = timeout(HANDSHAKE_TIMEOUT, handshake(stream, &token)).await;
+                    let hello = timeout(HANDSHAKE_TIMEOUT, handshake(stream, &token, &fingerprint)).await;
                     drop(permit);
                     let result = match hello {
                         Ok(Ok((stream, command))) => dispatch(stream, &command, state).await,
@@ -106,7 +112,11 @@ pub async fn serve(
     }
 }
 
-async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, token: &str) -> Result<(S, String)> {
+async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    token: &str,
+    server_fingerprint: &str,
+) -> Result<(S, String)> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
     let nonce = hex::encode(bytes);
@@ -119,10 +129,15 @@ async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, token: &str
         send(&mut stream, "ERR wrong token").await?;
         bail!("wrong token");
     }
+    send(&mut stream, &format!("OK {server_fingerprint}")).await?;
     Ok((stream, command.to_owned()))
 }
 
-async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, command: &str, state: Shared) -> Result<()> {
+async fn dispatch<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mut stream: S,
+    command: &str,
+    state: Shared,
+) -> Result<()> {
     if command == "CONTROL" {
         return control_session(stream, state).await;
     }
@@ -132,12 +147,14 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, command: &st
         .parse()?;
     let visitor = state.lock().await.pending.remove(&id);
     let mut visitor = visitor.context("connection expired")?;
-    send(&mut stream, "OK").await?;
     let _ = copy_bidirectional(&mut visitor, &mut stream).await;
     Ok(())
 }
 
-async fn control_session<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, state: Shared) -> Result<()> {
+async fn control_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mut stream: S,
+    state: Shared,
+) -> Result<()> {
     let (tx, mut rx) = mpsc::channel(MAX_PENDING);
     {
         let mut s = state.lock().await;
@@ -211,7 +228,7 @@ async fn offline(mut visitor: TcpStream) {
 
 async fn connect(
     server: &str,
-    tls_host: &str,
+    tls_host: ServerName<'static>,
     token: &str,
     command: &str,
     connector: &TlsConnector,
@@ -221,36 +238,45 @@ async fn connect(
         let tcp = TcpStream::connect(server)
             .await
             .with_context(|| format!("cannot reach {server}"))?;
-        let dns = ServerName::try_from(tls_host)?;
-        let mut stream = connector.connect(dns, tcp).await?;
-        if let Some(pin) = pin {
-            verify_pin(&stream, pin)?;
-        } else {
-            if let Ok(certs) = stream.server_certificate() {
-                if let Some(leaf) = certs.first() {
-                    let digest = Sha256::digest(leaf.as_ref());
-                    eprintln!("server certificate fingerprint (pin this on future connects): {}", hex::encode(digest));
-                }
-            }
-        }
+        let mut stream = connector.connect(tls_host, tcp).await?;
         let nonce = read_line(&mut stream).await?;
         let mac = hex::encode(sign(token, &nonce, command).finalize().into_bytes());
         send(&mut stream, &format!("{command} {mac}")).await?;
         let reply = read_line(&mut stream).await?;
-        ensure!(reply == "OK", "server refused: {reply}");
+        if let Some(fingerprint) = reply.strip_prefix("OK ") {
+            if let Some(pin) = pin {
+                let expected_hex = hex::encode(pin);
+                verify_pin(fingerprint, &expected_hex)?;
+            } else {
+                eprintln!("server certificate fingerprint: {fingerprint}");
+            }
+        } else {
+            ensure!(reply == "OK", "server refused: {reply}");
+        }
         Ok(stream)
-    }).await?
+    })
+    .await?
 }
 
 pub async fn run_client(
-    server: &str,
+    server: &'static str,
+    tls_host: ServerName<'static>,
     local: &str,
-    tls_host: &str,
     token: &str,
     connector: TlsConnector,
     pin: Option<Vec<u8>>,
 ) -> Result<()> {
-    let mut control = connect(server, tls_host, token, "CONTROL", &connector, pin.as_deref()).await?;
+    let mut control = connect(
+        server,
+        tls_host.clone(),
+        token,
+        "CONTROL",
+        &connector,
+        pin.as_deref(),
+    )
+    .await?;
+    let confirm = read_line(&mut control).await?;
+    ensure!(confirm == "OK", "control session refused: {confirm}");
     eprintln!("tunnel open: {server} -> {local}");
     loop {
         let line = timeout(DEAD_AFTER, read_line(&mut control))
@@ -260,11 +286,22 @@ pub async fn run_client(
             send(&mut control, "PONG").await?;
         } else if let Some(id) = line.strip_prefix("OPEN ") {
             let command = format!("DATA {id}");
-            let (server, local, tls_host, token) = (server.to_owned(), local.to_owned(), tls_host.to_owned(), token.to_owned());
+            let (server, tls_host, local, token) =
+                (server, tls_host.clone(), local.to_owned(), token.to_owned());
             let connector = connector.clone();
             let pin = pin.clone();
             tokio::spawn(async move {
-                if let Err(e) = forward(&server, &tls_host, &local, &token, &command, connector, pin.as_deref()).await {
+                if let Err(e) = forward(
+                    server,
+                    tls_host,
+                    &local,
+                    &token,
+                    &command,
+                    connector,
+                    pin.as_deref(),
+                )
+                .await
+                {
                     eprintln!("forward failed: {e:#}");
                 }
             });
@@ -273,8 +310,8 @@ pub async fn run_client(
 }
 
 async fn forward(
-    server: &str,
-    tls_host: &str,
+    server: &'static str,
+    tls_host: ServerName<'static>,
     local: &str,
     token: &str,
     command: &str,

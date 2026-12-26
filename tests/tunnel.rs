@@ -6,6 +6,7 @@ use tokio::{
 };
 
 const TOKEN: &str = "test-token-0123456789";
+const WRONG_TOKEN: &str = "wrong-token-9999999999";
 
 async fn bind() -> (TcpListener, String) {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -27,14 +28,22 @@ async fn echo_app() -> String {
     addr
 }
 
-async fn tls_server() -> (String, String, String) {
+async fn tls_server() -> (String, String, String, String) {
     let (c, control) = bind().await;
     let (p, public) = bind().await;
-    let (cert_pem, _key_pem) = portpipe::cert::generate_self_signed("localhost").unwrap();
-    let tls_config = std::sync::Arc::new(portpipe::tls::server_config(&cert_pem, &cert_pem).unwrap());
+    let (cert_pem, key_pem) = portpipe::cert::generate_self_signed("localhost").unwrap();
+    let fingerprint = portpipe::cert::cert_fingerprint(&cert_pem).unwrap();
+    let tls_config =
+        std::sync::Arc::new(portpipe::tls::server_config(&cert_pem, &key_pem).unwrap());
     let token = TOKEN.to_string();
-    tokio::spawn(portpipe::serve(c, p, token, tls_config));
-    (control, public, cert_pem)
+    tokio::spawn(portpipe::serve(
+        c,
+        p,
+        token,
+        tls_config,
+        fingerprint.clone(),
+    ));
+    (control, public, cert_pem, fingerprint)
 }
 
 async fn roundtrip(public: &str, data: Vec<u8>) -> Vec<u8> {
@@ -57,11 +66,22 @@ async fn roundtrip(public: &str, data: Vec<u8>) -> Vec<u8> {
 #[tokio::test]
 async fn forwards_many_large_connections() {
     let app = echo_app().await;
-    let (control, public, cert_pem) = tls_server().await;
-    let pin = hex::decode(portpipe::cert::cert_fingerprint(&cert_pem).unwrap()).unwrap();
+    let (_control, public, _cert_pem, fingerprint) = tls_server().await;
+    let pin = hex::decode(&fingerprint).unwrap();
     let config = portpipe::tls::client_config().unwrap();
     let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
-    tokio::spawn(portpipe::run_client(&control, &app, "localhost", TOKEN, connector, Some(pin)));
+    let server_static: &'static str = Box::leak(_control.clone().into_boxed_str());
+    let tls_host_static: &'static str = Box::leak("localhost".to_string().into_boxed_str());
+    let tls_host = rustls_pki_types::ServerName::try_from(tls_host_static).unwrap();
+    let app_static: &'static str = Box::leak(app.into_boxed_str());
+    tokio::spawn(portpipe::run_client(
+        server_static,
+        tls_host,
+        app_static,
+        TOKEN,
+        connector,
+        Some(pin),
+    ));
     sleep(Duration::from_millis(300)).await;
 
     let tasks: Vec<_> = (0..20u8)
@@ -80,38 +100,70 @@ async fn forwards_many_large_connections() {
 
 #[tokio::test]
 async fn rejects_wrong_token() {
-    let (control, _public, cert_pem) = tls_server().await;
-    let pin = hex::decode(portpipe::cert::cert_fingerprint(&cert_pem).unwrap()).unwrap();
+    let (_control, _public, _cert_pem, fingerprint) = tls_server().await;
+    let pin = hex::decode(&fingerprint).unwrap();
     let config = portpipe::tls::client_config().unwrap();
     let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
-    let err = portpipe::run_client(&control, "127.0.0.1:1", "localhost", "not-the-right-token", connector, Some(pin))
-        .await
-        .unwrap_err();
+    let server_static: &'static str = Box::leak(_control.clone().into_boxed_str());
+    let tls_host_static: &'static str = Box::leak("localhost".to_string().into_boxed_str());
+    let tls_host = rustls_pki_types::ServerName::try_from(tls_host_static).unwrap();
+    let err = portpipe::run_client(
+        server_static,
+        tls_host,
+        "127.0.0.1:1",
+        WRONG_TOKEN,
+        connector,
+        Some(pin),
+    )
+    .await
+    .unwrap_err();
     assert!(err.to_string().contains("wrong token"), "{err}");
 }
 
 #[tokio::test]
 async fn rejects_second_client() {
-    let (control, _public, cert_pem) = tls_server().await;
-    let pin = hex::decode(portpipe::cert::cert_fingerprint(&cert_pem).unwrap()).unwrap();
+    let (_control, _public, _cert_pem, fingerprint) = tls_server().await;
+    let pin = hex::decode(&fingerprint).unwrap();
     let config = portpipe::tls::client_config().unwrap();
     let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
     let connector2 = connector.clone();
-    let first = control.clone();
-    tokio::spawn(portpipe::run_client(&first, "127.0.0.1:1", "localhost", TOKEN, connector, Some(pin.clone())));
+    let server_static: &'static str = Box::leak(_control.clone().into_boxed_str());
+    let tls_host_static: &'static str = Box::leak("localhost".to_string().into_boxed_str());
+    let tls_host = rustls_pki_types::ServerName::try_from(tls_host_static).unwrap();
+    let _first = _control.clone();
+    tokio::spawn(portpipe::run_client(
+        server_static,
+        tls_host.clone(),
+        "127.0.0.1:1",
+        TOKEN,
+        connector,
+        Some(pin.clone()),
+    ));
     sleep(Duration::from_millis(300)).await;
-    let err = portpipe::run_client(&control, "127.0.0.1:1", "localhost", TOKEN, connector2, Some(pin))
-        .await
-        .unwrap_err();
+    let err = portpipe::run_client(
+        server_static,
+        tls_host,
+        "127.0.0.1:1",
+        TOKEN,
+        connector2,
+        Some(pin),
+    )
+    .await
+    .unwrap_err();
     assert!(err.to_string().contains("already connected"), "{err}");
 }
 
 #[tokio::test]
 async fn says_offline_without_a_client() {
-    let (_control, public, _cert_pem) = tls_server().await;
+    let (_control, public, _cert_pem, _fingerprint) = tls_server().await;
     let mut s = TcpStream::connect(&public).await.unwrap();
-    s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+    s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        .await
+        .unwrap();
     let mut out = String::new();
-    timeout(Duration::from_secs(5), s.read_to_string(&mut out)).await.unwrap().unwrap();
+    timeout(Duration::from_secs(5), s.read_to_string(&mut out))
+        .await
+        .unwrap()
+        .unwrap();
     assert!(out.starts_with("HTTP/1.1 502"), "{out}");
 }
