@@ -102,12 +102,10 @@ async fn main() -> Result<()> {
                 }
                 None => (control, public, cert, key),
             };
-            let cert_pem = std::fs::read_to_string(&cert)
-                .with_context(|| format!("reading cert {}", cert.display()))?;
-            let key_pem = std::fs::read_to_string(&key)
-                .with_context(|| format!("reading key {}", key.display()))?;
+            let (cert_pem, key_pem) = portpipe::cert::load_or_generate(&cert, &key, "localhost")?;
             let tls_config = server_config(&cert_pem, &key_pem)?;
             let server_fingerprint = portpipe::cert::cert_fingerprint(&cert_pem)?;
+            eprintln!("certificate fingerprint: {server_fingerprint}");
             let c = TcpListener::bind(&control).await?;
             let p = TcpListener::bind(&public).await?;
             eprintln!("control on {control}, public on {public}");
