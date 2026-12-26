@@ -108,7 +108,7 @@ async fn forwards_many_large_connections() {
     let app = echo_app().await;
     let (_control, public, _cert_pem, fingerprint) = tls_server().await;
     let pin = hex::decode(&fingerprint).unwrap();
-    let config = portpipe::tls::client_config().unwrap();
+    let config = portpipe::tls::client_config(Some(&fingerprint), None).unwrap();
     let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
     let server_static: &'static str = Box::leak(_control.clone().into_boxed_str());
     let tls_host_static: &'static str = Box::leak("localhost".to_string().into_boxed_str());
@@ -142,7 +142,7 @@ async fn forwards_many_large_connections() {
 async fn rejects_wrong_token() {
     let (_control, _public, _cert_pem, fingerprint) = tls_server().await;
     let pin = hex::decode(&fingerprint).unwrap();
-    let config = portpipe::tls::client_config().unwrap();
+    let config = portpipe::tls::client_config(Some(&fingerprint), None).unwrap();
     let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
     let server_static: &'static str = Box::leak(_control.clone().into_boxed_str());
     let tls_host_static: &'static str = Box::leak("localhost".to_string().into_boxed_str());
@@ -165,7 +165,7 @@ async fn rejects_wrong_token() {
 async fn rejects_second_client() {
     let (_control, _public, _cert_pem, fingerprint) = tls_server().await;
     let pin = hex::decode(&fingerprint).unwrap();
-    let config = portpipe::tls::client_config().unwrap();
+    let config = portpipe::tls::client_config(Some(&fingerprint), None).unwrap();
     let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
     let connector2 = connector.clone();
     let server_static: &'static str = Box::leak(_control.clone().into_boxed_str());
@@ -216,7 +216,7 @@ async fn multi_tunnel_routes_by_subdomain() {
     let api = tagged_echo(b"B").await;
     let (_control, public, _cert_pem, fingerprint) = tls_server().await;
     let pin = hex::decode(&fingerprint).unwrap();
-    let config = portpipe::tls::client_config().unwrap();
+    let config = portpipe::tls::client_config(Some(&fingerprint), None).unwrap();
     let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
     let server_static: &'static str = Box::leak(_control.clone().into_boxed_str());
     let tls_host_static: &'static str = Box::leak("localhost".to_string().into_boxed_str());
@@ -252,7 +252,7 @@ async fn multi_tunnel_unknown_host_without_default_502() {
     let app = tagged_echo(b"A").await;
     let (_control, public, _cert_pem, fingerprint) = tls_server().await;
     let pin = hex::decode(&fingerprint).unwrap();
-    let config = portpipe::tls::client_config().unwrap();
+    let config = portpipe::tls::client_config(Some(&fingerprint), None).unwrap();
     let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
     let server_static: &'static str = Box::leak(_control.clone().into_boxed_str());
     let tls_host_static: &'static str = Box::leak("localhost".to_string().into_boxed_str());

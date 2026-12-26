@@ -142,7 +142,12 @@ async fn main() -> Result<()> {
                 Some(p) => Some(hex::decode(p).context("pin must be hex")?),
                 None => None,
             };
-            let config = client_config()?;
+            let tof_store = if pin_str.is_some() {
+                None
+            } else {
+                Some(std::path::PathBuf::from("portpipe.pin"))
+            };
+            let config = client_config(pin_str.as_deref(), tof_store)?;
             let connector = TlsConnector::from(Arc::new(config));
             let server_static: &'static str = Box::leak(endpoint.clone().into_boxed_str());
             let sni_static: &'static str = Box::leak(endpoint_host(&endpoint).into_boxed_str());

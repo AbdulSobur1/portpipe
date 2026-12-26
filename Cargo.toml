@@ -1,6 +1,6 @@
 [package]
 name = "portpipe"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "Expose a local port through your own server"
 license = "MIT"
@@ -25,3 +25,4 @@ sha2 = "0.11.3"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
 tokio-rustls = "0.25"
 toml = "1.2.3"
+webpki-roots = "1.0.12"
