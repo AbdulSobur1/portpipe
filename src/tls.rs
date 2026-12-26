@@ -50,7 +50,6 @@ pub fn client_config(
 #[derive(Debug)]
 pub struct PortpipeVerifier {
     chain_verifier: Option<Arc<dyn ServerCertVerifier>>,
-    sig_verifier: Option<Arc<dyn ServerCertVerifier>>,
     pin: Option<String>,
     tof_store: Option<std::path::PathBuf>,
 }
@@ -62,15 +61,6 @@ impl PortpipeVerifier {
         tof_store: Option<std::path::PathBuf>,
     ) -> Self {
         let roots = Arc::new(roots);
-        let sig_verifier: Option<Arc<dyn ServerCertVerifier>> = if !roots.is_empty() {
-            Some(
-                rustls::client::WebPkiServerVerifier::builder(roots.clone())
-                    .build()
-                    .expect("valid verifier"),
-            )
-        } else {
-            None
-        };
         let chain_verifier = if !roots.is_empty() {
             Some(
                 rustls::client::WebPkiServerVerifier::builder(roots)
@@ -83,7 +73,6 @@ impl PortpipeVerifier {
         };
         PortpipeVerifier {
             chain_verifier,
-            sig_verifier,
             pin,
             tof_store,
         }
@@ -142,14 +131,7 @@ impl ServerCertVerifier for PortpipeVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        if self.chain_verifier.is_none() {
-            return Ok(HandshakeSignatureValid::assertion());
-        }
-        if let Some(sv) = &self.sig_verifier {
-            sv.verify_tls12_signature(message, cert, dss)
-        } else {
-            Ok(HandshakeSignatureValid::assertion())
-        }
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &algorithms())
     }
 
     fn verify_tls13_signature(
@@ -158,34 +140,16 @@ impl ServerCertVerifier for PortpipeVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        if self.chain_verifier.is_none() {
-            return Ok(HandshakeSignatureValid::assertion());
-        }
-        if let Some(sv) = &self.sig_verifier {
-            sv.verify_tls13_signature(message, cert, dss)
-        } else {
-            Ok(HandshakeSignatureValid::assertion())
-        }
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &algorithms())
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        if self.chain_verifier.is_none() {
-            return vec![
-                rustls::SignatureScheme::RSA_PKCS1_SHA256,
-                rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
-                rustls::SignatureScheme::ED25519,
-            ];
-        }
-        if let Some(sv) = &self.sig_verifier {
-            sv.supported_verify_schemes()
-        } else {
-            vec![
-                rustls::SignatureScheme::RSA_PKCS1_SHA256,
-                rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
-                rustls::SignatureScheme::ED25519,
-            ]
-        }
+        algorithms().supported_schemes()
     }
+}
+
+fn algorithms() -> rustls::crypto::WebPkiSupportedAlgorithms {
+    rustls::crypto::ring::default_provider().signature_verification_algorithms
 }
 
 pub fn verify_pin(server_fingerprint: &str, expected_pin_hex: &str) -> Result<()> {
