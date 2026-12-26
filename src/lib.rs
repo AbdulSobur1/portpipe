@@ -44,6 +44,7 @@ const DEAD_AFTER: Duration = Duration::from_secs(30);
 const MAX_PENDING: usize = 256;
 const MAX_HANDSHAKES: usize = 128;
 const MAX_INITIAL: usize = 32 * 1024;
+const PENDING_TIMEOUT: Duration = Duration::from_secs(10);
 const INITIAL_TOTAL: Duration = Duration::from_secs(5);
 
 /// Global inspection toggle and log path (set from main).
@@ -116,7 +117,7 @@ struct State {
 }
 
 struct Pending {
-    visitor: TcpStream,
+    visitor: Option<TcpStream>,
     head: Vec<u8>,
 }
 
@@ -230,6 +231,7 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         .pending
         .remove(&id)
         .context("connection expired")?;
+    let mut visitor = visitor.take().context("connection expired")?;
     if !head.is_empty() {
         stream.write_all(&head).await?;
     }
@@ -403,8 +405,19 @@ async fn offer(visitor: TcpStream, state: Shared) {
         drop(s);
         return offline(visitor).await;
     }
-    s.pending.insert(id, Pending { visitor, head: buf });
+    s.pending.insert(id, Pending { visitor: Some(visitor), head: buf });
     drop(s);
+    let state2 = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(PENDING_TIMEOUT).await;
+        let v = {
+            let mut s = state2.lock().await;
+            s.pending.remove(&id).and_then(|p| p.visitor)
+        };
+        if let Some(v) = v {
+            offline(v).await;
+        }
+    });
 }
 
 /// Read whatever arrives until the end of an HTTP header block, a cap, or a
