@@ -4,9 +4,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use portpipe::config::{ClientConfig, ServerConfig, Tunnel};
 use portpipe::tls::{client_config, server_config};
-use portpipe::{run_client, serve};
+use portpipe::{CapturedRequest, run_client, serve, set_inspect, set_inspect_log};
 use rustls_pki_types::ServerName;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsConnector;
@@ -33,6 +32,10 @@ enum Command {
         key: PathBuf,
         #[arg(long)]
         config: Option<PathBuf>,
+        #[arg(long)]
+        inspect: bool,
+        #[arg(long)]
+        inspect_log: Option<PathBuf>,
     },
     Client {
         port: Option<u16>,
@@ -47,6 +50,13 @@ enum Command {
         pin: Option<String>,
         #[arg(long)]
         config: Option<PathBuf>,
+    },
+    Replay {
+        file: PathBuf,
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        target: String,
+        #[arg(long)]
+        index: Option<usize>,
     },
 }
 
@@ -80,10 +90,14 @@ async fn main() -> Result<()> {
             cert,
             key,
             config,
+            inspect,
+            inspect_log,
         } => {
+            set_inspect(inspect);
+            set_inspect_log(inspect_log);
             let (control, public, cert, key) = match config {
                 Some(path) => {
-                    let c = ServerConfig::load(&path)?;
+                    let c = portpipe::config::ServerConfig::load(&path)?;
                     (c.control, c.public, c.cert.into(), c.key.into())
                 }
                 None => (control, public, cert, key),
@@ -108,7 +122,7 @@ async fn main() -> Result<()> {
         } => {
             let (endpoint, tunnels, cfg_pin) = match config {
                 Some(path) => {
-                    let cfg = ClientConfig::load(&path)?;
+                    let cfg = portpipe::config::ClientConfig::load(&path)?;
                     ensure!(!cfg.tunnels.is_empty(), "config defines no tunnels");
                     let tunnels = cfg.tunnels();
                     (cfg.server, tunnels, cfg.pin)
@@ -116,7 +130,10 @@ async fn main() -> Result<()> {
                 None => {
                     let port = port.context("client requires a local port (or --config)")?;
                     let endpoint = server.context("--server is required")?;
-                    let tunnels = vec![Tunnel::new(format!("{host}:{port}"), None)];
+                    let tunnels = vec![portpipe::config::Tunnel::new(
+                        format!("{host}:{port}"),
+                        None,
+                    )];
                     (endpoint, tunnels, pin.clone())
                 }
             };
@@ -127,7 +144,6 @@ async fn main() -> Result<()> {
             };
             let config = client_config()?;
             let connector = TlsConnector::from(Arc::new(config));
-            // Leak static strings for the TLS connector (requires ServerName<'static>)
             let server_static: &'static str = Box::leak(endpoint.clone().into_boxed_str());
             let sni_static: &'static str = Box::leak(endpoint_host(&endpoint).into_boxed_str());
             let tls_host = ServerName::try_from(sni_static).context("invalid TLS hostname")?;
@@ -146,6 +162,56 @@ async fn main() -> Result<()> {
                 }
                 tokio::time::sleep(Duration::from_secs(3)).await;
             }
+        }
+        Command::Replay {
+            file,
+            target,
+            index,
+        } => {
+            let text = std::fs::read_to_string(&file)
+                .with_context(|| format!("reading {}", file.display()))?;
+            let mut captured: Vec<CapturedRequest> = Vec::new();
+            for line in text.lines() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let c: CapturedRequest =
+                    serde_json::from_str(line).with_context(|| format!("parsing {line}"))?;
+                captured.push(c);
+            }
+            ensure!(!captured.is_empty(), "no captured requests in {file:?}");
+            let idx = index.unwrap_or(captured.len() - 1);
+            ensure!(idx < captured.len(), "index {idx} out of range");
+            let c = &captured[idx];
+
+            let endpoint = target
+                .trim_start_matches("http://")
+                .trim_start_matches("https://")
+                .split('/')
+                .next()
+                .unwrap_or(&target)
+                .to_string();
+
+            let mut req = String::new();
+            req.push_str(&format!("{} {} HTTP/1.1\r\n", c.method, c.path));
+            for line in c.head.split("\r\n").skip(1) {
+                if line.is_empty() {
+                    break;
+                }
+                req.push_str(line);
+                req.push_str("\r\n");
+            }
+            req.push_str("\r\n");
+
+            eprintln!("replaying: {} {}", c.method, c.path);
+            use std::io::{Read, Write};
+            let mut stream = std::net::TcpStream::connect(&endpoint)
+                .with_context(|| format!("connecting to {endpoint}"))?;
+            stream.write_all(req.as_bytes())?;
+            let mut resp = Vec::new();
+            let _ = stream.read_to_end(&mut resp);
+            print!("{}", String::from_utf8_lossy(&resp));
+            Ok(())
         }
     }
 }

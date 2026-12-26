@@ -14,6 +14,8 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::{
     io::{
@@ -43,6 +45,67 @@ const MAX_PENDING: usize = 256;
 const MAX_HANDSHAKES: usize = 128;
 const MAX_INITIAL: usize = 32 * 1024;
 const INITIAL_TOTAL: Duration = Duration::from_secs(5);
+
+/// Global inspection toggle and log path (set from main).
+static INSPECT: AtomicBool = AtomicBool::new(false);
+static INSPECT_LOG: StdMutex<Option<std::path::PathBuf>> = StdMutex::new(None);
+
+pub fn set_inspect(enabled: bool) {
+    INSPECT.store(enabled, Ordering::Relaxed);
+}
+
+pub fn set_inspect_log(path: Option<std::path::PathBuf>) {
+    *INSPECT_LOG.lock().unwrap() = path;
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+pub struct CapturedRequest {
+    pub method: String,
+    pub path: String,
+    pub host: String,
+    pub head: String,
+}
+
+pub fn inspect_request(buf: &[u8]) {
+    if !INSPECT.load(Ordering::Relaxed) {
+        return;
+    }
+    let text = String::from_utf8_lossy(buf);
+    let mut lines = text.split("\r\n");
+    let request_line = lines.next().unwrap_or("").to_string();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("").to_string();
+    let mut host = String::new();
+    for line in lines {
+        let lower = line.to_lowercase();
+        if lower.starts_with("host:") {
+            host = line[5..].trim().to_string();
+            break;
+        }
+    }
+    eprintln!("[inspect] {method} {path}  (Host: {host})");
+
+    let log_path = INSPECT_LOG.lock().unwrap().clone();
+    if let Some(log_path) = log_path {
+        let captured = CapturedRequest {
+            method,
+            path,
+            host,
+            head: text.to_string(),
+        };
+        if let Ok(json) = serde_json::to_string(&captured) {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+            {
+                let _ = writeln!(f, "{json}");
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 struct State {
@@ -315,6 +378,7 @@ async fn control_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 async fn offer(visitor: TcpStream, state: Shared) {
     let mut visitor = visitor;
     let buf = read_initial(&mut visitor).await.unwrap_or_default();
+    inspect_request(&buf);
     let host_sub = host_subdomain(&buf);
     let (target, client) = {
         let s = state.lock().await;

@@ -92,15 +92,31 @@ PORTPIPE_TOKEN=<secret> portpipe server --config server.toml
 - Anyone who knows your public URL can reach your local app — protect it
   accordingly (e.g. behind auth in your app).
 
+## Request inspection
+Run the server with `--inspect` to log each HTTP request (method, path, host) to stderr:
+```bash
+PORTPIPE_TOKEN=<secret> portpipe server --inspect
+```
+Add `--inspect-log requests.jsonl` to also append each captured request as a JSON line for later replay:
+```bash
+PORTPIPE_TOKEN=<secret> portpipe server --inspect --inspect-log requests.jsonl
+```
+Replay a captured request:
+```bash
+portpipe replay requests.jsonl --target http://localhost:8080
+portpipe replay requests.jsonl --target http://localhost:8080 --index 3
+```
+
 ## Limits
 - One client per server.
-- No request inspector/replay yet.
 
 ## Roadmap
 - [x] TLS between client and server
 - [x] Multiple tunnels by subdomain
 - [x] TOML config file
-- [ ] Request inspector and replay
+- [x] Request inspector (logging + JSON capture)
+- [x] Replay captured requests
+- [ ] Response body capture in inspector
 
 ## Deploy (production)
 1. Get a Linux VPS with a public IP and a DNS `A` record pointing your domain to it.
