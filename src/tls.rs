@@ -117,8 +117,13 @@ impl ServerCertVerifier for PortpipeVerifier {
                         return Err(rustls::Error::General("certificate pin changed".into()));
                     }
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if std::fs::write(store, &fingerprint).is_err() {
+                        return Err(rustls::Error::General("cannot save pin".into()));
+                    }
+                }
                 Err(_) => {
-                    let _ = std::fs::write(store, &fingerprint);
+                    return Err(rustls::Error::General("cannot read pin".into()));
                 }
             }
         }

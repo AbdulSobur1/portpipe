@@ -143,7 +143,17 @@ async fn main() -> Result<()> {
             let tof_store = if pin_str.is_some() {
                 None
             } else {
-                Some(std::path::PathBuf::from("portpipe.pin"))
+                let base = if cfg!(windows) {
+                    std::env::var("APPDATA").map(std::path::PathBuf::from).ok()
+                } else {
+                    std::env::var("HOME")
+                        .map(|h| std::path::PathBuf::from(h).join(".config"))
+                        .ok()
+                }
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+                let dir = base.join("portpipe");
+                let _ = std::fs::create_dir_all(&dir);
+                Some(dir.join("portpipe.pin"))
             };
             let config = client_config(pin_str.as_deref(), tof_store)?;
             let connector = TlsConnector::from(Arc::new(config));
