@@ -89,19 +89,43 @@ pub fn inspect_request(buf: &[u8]) {
 
     let log_path = INSPECT_LOG.lock().unwrap().clone();
     if let Some(log_path) = log_path {
-        let captured = CapturedRequest {
-            method,
-            path,
-            host,
-            head: text.to_string(),
-        };
+    // Redact sensitive headers.
+    let mut redacted = String::new();
+    for line in text.split("\r\n") {
+        let lower = line.to_lowercase();
+        if lower.starts_with("authorization:") || lower.starts_with("cookie:") {
+            redacted.push_str(line.split(':').next().unwrap_or(line));
+            redacted.push_str(": [redacted]\r\n");
+        } else {
+            redacted.push_str(line);
+            redacted.push_str("\r\n");
+        }
+    }
+    // remove trailing extra
+    let redacted = redacted.trim_end_matches("\r\n").to_string() + "\r\n";
+    let captured = CapturedRequest {
+        method,
+        path,
+        host,
+        head: redacted,
+    };
         if let Ok(json) = serde_json::to_string(&captured) {
             use std::io::Write;
+            if let Ok(meta) = std::fs::metadata(&log_path)
+                && meta.len() > 10 * 1024 * 1024
+            {
+                return;
+            }
             if let Ok(mut f) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&log_path)
             {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+                }
                 let _ = writeln!(f, "{json}");
             }
         }
