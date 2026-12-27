@@ -209,21 +209,37 @@ async fn main() -> Result<()> {
                 .to_string();
 
             let mut req = String::new();
-            req.push_str(&format!("{} {} HTTP/1.1\r\n", c.method, c.path));
-            for line in c.head.split("\r\n").skip(1) {
-                if line.is_empty() {
-                    break;
+            req.push_str(&format!("{} {} HTTP/1.1\\r\\n", c.method, c.path));
+            let mut body = String::new();
+            let mut in_body = false;
+            for line in c.head.split("\\r\\n") {
+                if in_body {
+                    body.push_str(line);
+                    body.push_str("\\r\\n");
+                    continue;
                 }
+                if line.is_empty() {
+                    in_body = true;
+                    continue;
+                }
+                if line.to_lowercase().starts_with("content-length:") {
+                    req.push_str(line);
+                    req.push_str("\\r\\n");
+                    continue;
+                }
+                // skip other headers? keep all headers
                 req.push_str(line);
-                req.push_str("\r\n");
+                req.push_str("\\r\\n");
             }
-            req.push_str("\r\n");
-
+            req.push_str("\\r\\n");
+            req.push_str(&body);
             eprintln!("replaying: {} {}", c.method, c.path);
             use std::io::{Read, Write};
             let mut stream = std::net::TcpStream::connect(&endpoint)
                 .with_context(|| format!("connecting to {endpoint}"))?;
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
             stream.write_all(req.as_bytes())?;
+            let _ = stream.shutdown(std::net::Shutdown::Write);
             let mut resp = Vec::new();
             let _ = stream.read_to_end(&mut resp);
             print!("{}", String::from_utf8_lossy(&resp));
