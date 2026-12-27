@@ -8,6 +8,7 @@ use tokio_rustls::client::TlsStream;
 pub type TunnelStream = TlsStream<tokio::net::TcpStream>;
 
 pub fn server_config(cert_pem: &str, key_pem: &str) -> Result<ServerConfig> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let certs: Vec<CertificateDer> = pem::parse_many(cert_pem)
         .map_err(|e| anyhow::anyhow!("bad cert PEM: {e}"))?
         .into_iter()
@@ -27,6 +28,7 @@ pub fn client_config(
     pin: Option<&str>,
     tof_store: Option<std::path::PathBuf>,
 ) -> Result<ClientConfig> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let roots = if pin.is_none() && tof_store.is_none() {
         // CA mode: use Mozilla roots.
         let mut store = RootCertStore::empty();
@@ -117,8 +119,13 @@ impl ServerCertVerifier for PortpipeVerifier {
                         return Err(rustls::Error::General("certificate pin changed".into()));
                     }
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if std::fs::write(store, &fingerprint).is_err() {
+                        return Err(rustls::Error::General("cannot save pin".into()));
+                    }
+                }
                 Err(_) => {
-                    let _ = std::fs::write(store, &fingerprint);
+                    return Err(rustls::Error::General("cannot read pin".into()));
                 }
             }
         }

@@ -44,6 +44,7 @@ const DEAD_AFTER: Duration = Duration::from_secs(30);
 const MAX_PENDING: usize = 256;
 const MAX_HANDSHAKES: usize = 128;
 const MAX_INITIAL: usize = 32 * 1024;
+const PENDING_TIMEOUT: Duration = Duration::from_secs(10);
 const INITIAL_TOTAL: Duration = Duration::from_secs(5);
 
 /// Global inspection toggle and log path (set from main).
@@ -88,19 +89,43 @@ pub fn inspect_request(buf: &[u8]) {
 
     let log_path = INSPECT_LOG.lock().unwrap().clone();
     if let Some(log_path) = log_path {
+        // Redact sensitive headers.
+        let mut redacted = String::new();
+        for line in text.split("\r\n") {
+            let lower = line.to_lowercase();
+            if lower.starts_with("authorization:") || lower.starts_with("cookie:") {
+                redacted.push_str(line.split(':').next().unwrap_or(line));
+                redacted.push_str(": [redacted]\r\n");
+            } else {
+                redacted.push_str(line);
+                redacted.push_str("\r\n");
+            }
+        }
+        // remove trailing extra
+        let redacted = redacted.trim_end_matches("\r\n").to_string() + "\r\n";
         let captured = CapturedRequest {
             method,
             path,
             host,
-            head: text.to_string(),
+            head: redacted,
         };
         if let Ok(json) = serde_json::to_string(&captured) {
             use std::io::Write;
+            if let Ok(meta) = std::fs::metadata(&log_path)
+                && meta.len() > 10 * 1024 * 1024
+            {
+                return;
+            }
             if let Ok(mut f) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&log_path)
             {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+                }
                 let _ = writeln!(f, "{json}");
             }
         }
@@ -116,7 +141,7 @@ struct State {
 }
 
 struct Pending {
-    visitor: TcpStream,
+    visitor: Option<TcpStream>,
     head: Vec<u8>,
 }
 
@@ -230,6 +255,7 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         .pending
         .remove(&id)
         .context("connection expired")?;
+    let mut visitor = visitor.take().context("connection expired")?;
     if !head.is_empty() {
         stream.write_all(&head).await?;
     }
@@ -403,8 +429,25 @@ async fn offer(visitor: TcpStream, state: Shared) {
         drop(s);
         return offline(visitor).await;
     }
-    s.pending.insert(id, Pending { visitor, head: buf });
+    s.pending.insert(
+        id,
+        Pending {
+            visitor: Some(visitor),
+            head: buf,
+        },
+    );
     drop(s);
+    let state2 = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(PENDING_TIMEOUT).await;
+        let v = {
+            let mut s = state2.lock().await;
+            s.pending.remove(&id).and_then(|p| p.visitor)
+        };
+        if let Some(v) = v {
+            offline(v).await;
+        }
+    });
 }
 
 /// Read whatever arrives until the end of an HTTP header block, a cap, or a
@@ -427,6 +470,18 @@ async fn read_initial(visitor: &mut TcpStream) -> std::io::Result<Vec<u8>> {
             Ok(Err(_)) | Err(_) => break,
         };
         buf.extend_from_slice(&chunk[..n]);
+        // Non-HTTP traffic: don't hold the connection open waiting for headers.
+        let head = String::from_utf8_lossy(&buf);
+        if !head.starts_with("GET ")
+            && !head.starts_with("POST ")
+            && !head.starts_with("PUT ")
+            && !head.starts_with("DELETE ")
+            && !head.starts_with("HEAD ")
+            && !head.starts_with("PATCH ")
+            && !head.starts_with("OPTIONS ")
+        {
+            break;
+        }
         if buf.windows(4).any(|w| w == b"\r\n\r\n") {
             break;
         }

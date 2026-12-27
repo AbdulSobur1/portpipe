@@ -27,6 +27,11 @@ pub fn load_or_generate(cert_path: &Path, key_path: &Path, host: &str) -> Result
     }
     fs::write(cert_path, &cert)?;
     fs::write(key_path, &key)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(key_path, fs::Permissions::from_mode(0o600))?;
+    }
     Ok((cert, key))
 }
 

@@ -48,6 +48,8 @@ enum Command {
             help = "SHA-256 hex fingerprint of the server TLS certificate (TOFU pin)"
         )]
         pin: Option<String>,
+        #[arg(long, help = "Use normal certificate authority validation")]
+        ca: bool,
         #[arg(long)]
         config: Option<PathBuf>,
     },
@@ -93,7 +95,7 @@ async fn main() -> Result<()> {
             inspect,
             inspect_log,
         } => {
-            set_inspect(inspect);
+            set_inspect(inspect || inspect_log.is_some());
             set_inspect_log(inspect_log);
             let (control, public, cert, key) = match config {
                 Some(path) => {
@@ -102,12 +104,10 @@ async fn main() -> Result<()> {
                 }
                 None => (control, public, cert, key),
             };
-            let cert_pem = std::fs::read_to_string(&cert)
-                .with_context(|| format!("reading cert {}", cert.display()))?;
-            let key_pem = std::fs::read_to_string(&key)
-                .with_context(|| format!("reading key {}", key.display()))?;
+            let (cert_pem, key_pem) = portpipe::cert::load_or_generate(&cert, &key, "localhost")?;
             let tls_config = server_config(&cert_pem, &key_pem)?;
             let server_fingerprint = portpipe::cert::cert_fingerprint(&cert_pem)?;
+            eprintln!("certificate fingerprint: {server_fingerprint}");
             let c = TcpListener::bind(&control).await?;
             let p = TcpListener::bind(&public).await?;
             eprintln!("control on {control}, public on {public}");
@@ -118,6 +118,7 @@ async fn main() -> Result<()> {
             server,
             host,
             pin,
+            ca,
             config,
         } => {
             let (endpoint, tunnels, cfg_pin) = match config {
@@ -142,12 +143,22 @@ async fn main() -> Result<()> {
                 Some(p) => Some(hex::decode(p).context("pin must be hex")?),
                 None => None,
             };
-            let tof_store = if pin_str.is_some() {
+            let tof_store = if pin_str.is_some() || ca {
                 None
             } else {
-                Some(std::path::PathBuf::from("portpipe.pin"))
+                let base = if cfg!(windows) {
+                    std::env::var("APPDATA").map(std::path::PathBuf::from).ok()
+                } else {
+                    std::env::var("HOME")
+                        .map(|h| std::path::PathBuf::from(h).join(".config"))
+                        .ok()
+                }
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+                let dir = base.join("portpipe");
+                let _ = std::fs::create_dir_all(&dir);
+                Some(dir.join("portpipe.pin"))
             };
-            let config = client_config(pin_str.as_deref(), tof_store)?;
+            let config = client_config(if ca { None } else { pin_str.as_deref() }, tof_store)?;
             let connector = TlsConnector::from(Arc::new(config));
             let server_static: &'static str = Box::leak(endpoint.clone().into_boxed_str());
             let sni_static: &'static str = Box::leak(endpoint_host(&endpoint).into_boxed_str());
@@ -198,21 +209,39 @@ async fn main() -> Result<()> {
                 .to_string();
 
             let mut req = String::new();
-            req.push_str(&format!("{} {} HTTP/1.1\r\n", c.method, c.path));
-            for line in c.head.split("\r\n").skip(1) {
-                if line.is_empty() {
-                    break;
+            req.push_str(&format!("{} {} HTTP/1.1\\r\\n", c.method, c.path));
+            let mut body = String::new();
+            let mut in_body = false;
+            for line in c.head.split("\\r\\n") {
+                if in_body {
+                    body.push_str(line);
+                    body.push_str("\\r\\n");
+                    continue;
                 }
+                if line.is_empty() {
+                    in_body = true;
+                    continue;
+                }
+                if line.to_lowercase().starts_with("content-length:") {
+                    req.push_str(line);
+                    req.push_str("\\r\\n");
+                    continue;
+                }
+                // skip other headers? keep all headers
                 req.push_str(line);
-                req.push_str("\r\n");
+                req.push_str("\\r\\n");
             }
-            req.push_str("\r\n");
-
+            req.push_str("\\r\\n");
+            req.push_str(&body);
             eprintln!("replaying: {} {}", c.method, c.path);
             use std::io::{Read, Write};
             let mut stream = std::net::TcpStream::connect(&endpoint)
                 .with_context(|| format!("connecting to {endpoint}"))?;
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .ok();
             stream.write_all(req.as_bytes())?;
+            let _ = stream.shutdown(std::net::Shutdown::Write);
             let mut resp = Vec::new();
             let _ = stream.read_to_end(&mut resp);
             print!("{}", String::from_utf8_lossy(&resp));
