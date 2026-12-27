@@ -237,7 +237,9 @@ async fn main() -> Result<()> {
             use std::io::{Read, Write};
             let mut stream = std::net::TcpStream::connect(&endpoint)
                 .with_context(|| format!("connecting to {endpoint}"))?;
-            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .ok();
             stream.write_all(req.as_bytes())?;
             let _ = stream.shutdown(std::net::Shutdown::Write);
             let mut resp = Vec::new();
