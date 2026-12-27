@@ -28,6 +28,7 @@ pub fn client_config(
     pin: Option<&str>,
     tof_store: Option<std::path::PathBuf>,
 ) -> Result<ClientConfig> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let roots = if pin.is_none() && tof_store.is_none() {
         // CA mode: use Mozilla roots.
         let mut store = RootCertStore::empty();

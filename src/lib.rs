@@ -482,7 +482,7 @@ async fn read_initial(visitor: &mut TcpStream) -> std::io::Result<Vec<u8>> {
         {
             break;
         }
-        if buf.windows(4).any(|w| w == b"\\r\\n\\r\\n") {
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
             break;
         }
     }
