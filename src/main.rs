@@ -95,7 +95,7 @@ async fn main() -> Result<()> {
             inspect,
             inspect_log,
         } => {
-            set_inspect(inspect);
+            set_inspect(inspect || inspect_log.is_some());
             set_inspect_log(inspect_log);
             let (control, public, cert, key) = match config {
                 Some(path) => {
