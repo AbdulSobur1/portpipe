@@ -8,6 +8,7 @@ use tokio_rustls::client::TlsStream;
 pub type TunnelStream = TlsStream<tokio::net::TcpStream>;
 
 pub fn server_config(cert_pem: &str, key_pem: &str) -> Result<ServerConfig> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let certs: Vec<CertificateDer> = pem::parse_many(cert_pem)
         .map_err(|e| anyhow::anyhow!("bad cert PEM: {e}"))?
         .into_iter()
