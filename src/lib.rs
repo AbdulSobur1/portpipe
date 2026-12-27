@@ -470,7 +470,19 @@ async fn read_initial(visitor: &mut TcpStream) -> std::io::Result<Vec<u8>> {
             Ok(Err(_)) | Err(_) => break,
         };
         buf.extend_from_slice(&chunk[..n]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        // Non-HTTP traffic: don't hold the connection open waiting for headers.
+        let head = String::from_utf8_lossy(&buf);
+        if !head.starts_with("GET ")
+            && !head.starts_with("POST ")
+            && !head.starts_with("PUT ")
+            && !head.starts_with("DELETE ")
+            && !head.starts_with("HEAD ")
+            && !head.starts_with("PATCH ")
+            && !head.starts_with("OPTIONS ")
+        {
+            break;
+        }
+        if buf.windows(4).any(|w| w == b"\\r\\n\\r\\n") {
             break;
         }
     }
